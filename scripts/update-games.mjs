@@ -150,8 +150,11 @@ async function keepExistingGames(freshGames, path) {
 
 export async function refreshCatalog({ check = false, path = outputPath, load = loadGames } = {}) {
   const freshGames = await load();
-  if (freshGames.length < 2000) throw new Error(`Only ${freshGames.length} unique games were found; 2000 are required.`);
+  // A reduced upstream catalog may still provide useful updates, but must never
+  // replace the existing selection with a tiny or empty snapshot.
+  if (freshGames.length < 1000) throw new Error(`Only ${freshGames.length} fresh unique games were found; 1000 are required for an incremental refresh.`);
   const games = await keepExistingGames(freshGames, path);
+  if (games.length < 2000) throw new Error(`Only ${games.length} unique games were found in the combined catalog; 2000 are required.`);
   if (check) {
     console.log(`Catalog check passed: ${games.length} unique Steam games.`);
   } else {
