@@ -1,0 +1,93 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { makePageFetcher, loadGames, refreshCatalog } from './update-games.mjs';
+
+const game = { appid: 42, name: 'Example Game', positive: 12, negative: 0 };
+const json = (payload) => Response.json(payload);
+
+function mockFetcher(responses) {
+  let time = 0;
+  const calls = [];
+  const warnings = [];
+  const fetchPage = makePageFetcher({
+    now: () => time,
+    sleep: async (ms) => { time += ms; },
+    warn: (message) => warnings.push(message),
+    fetchImpl: async (url, opts) => {
+      calls.push({ page: new URL(url).searchParams.get('page'), time, signal: opts.signal });
+      const result = responses.shift();
+      if (result instanceof Error) throw result;
+      assert.ok(result, 'unexpected extra request');
+      return result;
+    },
+  });
+  return { fetchPage, calls, warnings };
+}
+
+test('retries an HTTP-200 non-JSON response and respects poll intervals across pages', async () => {
+  const mock = mockFetcher([new Response('Connection error'), json({ 42: game }), json({ 42: game })]);
+  assert.deepEqual(await mock.fetchPage(0), [game]);
+  assert.deepEqual(await mock.fetchPage(1), [game]);
+  assert.deepEqual(mock.calls.map(({ page, time }) => [page, time]), [
+    ['0', 0], ['0', 60_000], ['1', 120_000],
+  ]);
+  assert.match(mock.warnings[0], /page 0.*invalid JSON/);
+  assert.ok(mock.calls.every(({ signal }) => signal instanceof AbortSignal));
+});
+
+test('honors Retry-After and retries a network error, but rejects persistent failure', async () => {
+  const mock = mockFetcher([
+    new Response('rate limited', { status: 429, headers: { 'Retry-After': '120' } }),
+    new Error('network timeout'),
+    new Response('bad response', { status: 503 }),
+  ]);
+  await assert.rejects(mock.fetchPage(3), /page 3, attempt 3\/3: HTTP 503/);
+  assert.deepEqual(mock.calls.map(({ time }) => time), [0, 120_000, 180_000]);
+});
+
+test('rejects JSON error objects, empty response and malformed records', async () => {
+  const mock = mockFetcher([json({ error: 'Connection error' }), json({}), json({ 42: { appid: 42 } })]);
+  await assert.rejects(mock.fetchPage(2), /page 2, attempt 3\/3: unexpected catalog response shape/);
+  assert.equal(mock.calls.length, 3);
+});
+
+test('uses all ten pages and preserves filtering, deduplication and alphabetical sorting', async () => {
+  const pages = [];
+  const games = await loadGames(async (page) => {
+    pages.push(page);
+    return [
+      { appid: page + 100, name: 'Game ' + String(9 - page), positive: 20, developer: ' Studio ' },
+      { appid: 42, name: 'Example Game', positive: 12 },
+      { appid: 1234 + page, name: 'Game soundtrack', positive: 100 },
+      { appid: 5555 + page, name: 'No reviews', positive: 1 },
+    ];
+  });
+  assert.deepEqual(pages, Array.from({ length: 10 }, (_, i) => i));
+  assert.equal(games.length, 11);
+  assert.equal(games[0].title, 'Example Game');
+  assert.equal(games[1].title, 'Game 0');
+  assert.equal(games[1].developer, 'Studio');
+});
+
+test('leaves the existing catalog unchanged on errors, undersized catalogs and check mode', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'gameguesser-'));
+  const path = join(dir, 'catalog.json');
+  try {
+    await writeFile(path, 'old catalog');
+    const mock = mockFetcher([new Response('Connection'), new Response('Connection'), new Response('Connection')]);
+    await assert.rejects(refreshCatalog({ path, load: () => loadGames(mock.fetchPage) }), /invalid JSON/);
+    assert.equal(await readFile(path, 'utf8'), 'old catalog');
+    await assert.rejects(refreshCatalog({ path, load: async () => [] }), /2000 are required/);
+    assert.equal(await readFile(path, 'utf8'), 'old catalog');
+    const games = Array.from({ length: 2000 }, (_, i) => ({ appId: i + 1, title: 'Game ' + i, developer: '' }));
+    await refreshCatalog({ path, check: true, load: async () => games });
+    assert.equal(await readFile(path, 'utf8'), 'old catalog');
+    await refreshCatalog({ path, load: async () => games });
+    assert.deepEqual(JSON.parse(await readFile(path, 'utf8')), games);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

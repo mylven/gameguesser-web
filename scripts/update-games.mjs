@@ -1,5 +1,5 @@
 import { writeFile } from 'node:fs/promises';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const outputPath = fileURLToPath(new URL('../src/generated-games.json', import.meta.url));
 const maxGames = 6000;
@@ -13,15 +13,75 @@ function normalizedKey(title) {
     .replace(/[^\p{L}\p{N}]+/gu, '');
 }
 
-async function loadGames() {
+// SteamSpy documents one "all" request per 60 seconds and daily data refreshes.
+// https://steamspy.com/api.php
+const minRequestIntervalMs = 60_000;
+const maxAttempts = 3;
+const requestTimeoutMs = 30_000;
+
+function validPage(payload) {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return false;
+  const entries = Object.values(payload);
+  return entries.length > 0 && entries.every((game) =>
+    game && typeof game === 'object'
+    && Number.isInteger(Number(game.appid)) && Number(game.appid) > 0
+    && typeof game.name === 'string'
+    && game.positive != null && Number.isFinite(Number(game.positive))
+    && game.negative != null && Number.isFinite(Number(game.negative)));
+}
+
+// Share the rate limiter between pages and retries, not just successful requests.
+export function makePageFetcher({
+  fetchImpl = globalThis.fetch,
+  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  now = Date.now,
+  warn = console.warn,
+} = {}) {
+  let nextRequestAt = 0;
+  return async function fetchPage(page) {
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      const waitMs = nextRequestAt - now();
+      if (waitMs > 0) await sleep(waitMs);
+      nextRequestAt = now() + minRequestIntervalMs;
+      try {
+        const response = await fetchImpl(`https://steamspy.com/api.php?request=all&page=${page}`, {
+          headers: { 'user-agent': 'GameGuesserWeb/1.0 (game catalog build)', accept: 'application/json' },
+          signal: AbortSignal.timeout(requestTimeoutMs),
+        });
+        if (!response.ok) {
+          const retryAfter = response.headers.get('retry-after');
+          if (retryAfter) {
+            const seconds = Number(retryAfter);
+            const retryAt = Number.isFinite(seconds) ? now() + seconds * 1000 : Date.parse(retryAfter);
+            if (Number.isFinite(retryAt)) nextRequestAt = Math.max(nextRequestAt, retryAt);
+          }
+          await response.body?.cancel();
+          throw new Error(`HTTP ${response.status}`);
+        }
+        let payload;
+        try {
+          payload = await response.json();
+        } catch {
+          throw new Error(`invalid JSON (content type: ${response.headers.get('content-type') || 'unknown'})`);
+        }
+        if (!validPage(payload)) throw new Error('unexpected catalog response shape');
+        return Object.values(payload);
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : String(error);
+        const message = `SteamSpy page ${page}, attempt ${attempt}/${maxAttempts}: ${detail}`;
+        if (attempt === maxAttempts) throw new Error(message, { cause: error });
+        warn(message + '; retrying after the rate-limit interval.');
+      }
+    }
+  };
+}
+
+export async function loadGames(fetchPage = makePageFetcher()) {
   const results = [];
   for (let page = 0; page < 10; page += 1) {
-    const response = await fetch(`https://steamspy.com/api.php?request=all&page=${page}`, {
-      headers: { 'user-agent': 'GameGuesserWeb/1.0 (game catalog build)' },
-    });
-    if (!response.ok) throw new Error(`SteamSpy returned HTTP ${response.status} for page ${page}.`);
-    const payload = await response.json();
-    results.push(Object.values(payload));
+    const entries = await fetchPage(page);
+    results.push(entries);
+    console.log(`SteamSpy page ${page}: ${entries.length} entries.`);
   }
 
   const candidates = results.flat().filter((game) => {
@@ -56,17 +116,24 @@ async function loadGames() {
   return games.sort((left, right) => left.title.localeCompare(right.title, 'en'));
 }
 
-try {
-  const games = await loadGames();
+export async function refreshCatalog({ check = false, path = outputPath, load = loadGames } = {}) {
+  const games = await load();
   if (games.length < 2000) throw new Error(`Only ${games.length} unique games were found; 2000 are required.`);
-  if (process.argv.includes('--check')) {
+  if (check) {
     console.log(`Catalog check passed: ${games.length} unique Steam games.`);
   } else {
-    await writeFile(outputPath, `${JSON.stringify(games)}\n`, 'utf8');
+    await writeFile(path, `${JSON.stringify(games)}\n`, 'utf8');
     console.log(`Generated ${games.length} Steam game entries.`);
   }
-} catch (error) {
-  console.error(`Could not refresh the Steam catalog: ${error instanceof Error ? error.message : String(error)}`);
-  if (process.env.CI === 'true' || process.argv.includes('--check')) process.exitCode = 1;
-  else console.warn('The existing checked-in catalog was left unchanged.');
+  return games;
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  try {
+    await refreshCatalog({ check: process.argv.includes('--check') });
+  } catch (error) {
+    console.error(`Could not refresh the Steam catalog: ${error instanceof Error ? error.message : String(error)}`);
+    console.warn('The existing checked-in catalog was left unchanged.');
+    if (process.env.CI === 'true' || process.argv.includes('--check')) process.exitCode = 1;
+  }
 }
