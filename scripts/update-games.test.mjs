@@ -48,8 +48,8 @@ test('honors Retry-After and retries a network error, but rejects persistent fai
   assert.deepEqual(mock.calls.map(({ time }) => time), [0, 120_000, 180_000]);
 });
 
-test('rejects JSON error objects, empty response and malformed records', async () => {
-  const mock = mockFetcher([json({ error: 'Connection error' }), json({}), json({ 42: { appid: 42 } })]);
+test('rejects JSON error objects and malformed records', async () => {
+  const mock = mockFetcher([json({ error: 'Connection error' }), json({ notAGame: 'error' }), json({ 42: { appid: 42 } })]);
   await assert.rejects(mock.fetchPage(2), /page 2, attempt 3\/3: unexpected catalog response shape/);
   assert.equal(mock.calls.length, 3);
 });
@@ -63,6 +63,7 @@ test('uses all ten pages and preserves filtering, deduplication and alphabetical
       { appid: 42, name: 'Example Game', positive: 12 },
       { appid: 1234 + page, name: 'Game soundtrack', positive: 100 },
       { appid: 5555 + page, name: 'No reviews', positive: 1 },
+      ...Array.from({ length: 996 }, () => ({ appid: 42, name: 'Example Game', positive: 12 })),
     ];
   });
   assert.deepEqual(pages, Array.from({ length: 10 }, (_, i) => i));
@@ -76,18 +77,55 @@ test('leaves the existing catalog unchanged on errors, undersized catalogs and c
   const dir = await mkdtemp(join(tmpdir(), 'gameguesser-'));
   const path = join(dir, 'catalog.json');
   try {
-    await writeFile(path, 'old catalog');
+    const old = JSON.stringify([{ appId: 8888, title: 'Old game', developer: '' }]);
+    await writeFile(path, old);
     const mock = mockFetcher([new Response('Connection'), new Response('Connection'), new Response('Connection')]);
     await assert.rejects(refreshCatalog({ path, load: () => loadGames(mock.fetchPage) }), /invalid JSON/);
-    assert.equal(await readFile(path, 'utf8'), 'old catalog');
+    assert.equal(await readFile(path, 'utf8'), old);
     await assert.rejects(refreshCatalog({ path, load: async () => [] }), /2000 are required/);
-    assert.equal(await readFile(path, 'utf8'), 'old catalog');
+    assert.equal(await readFile(path, 'utf8'), old);
     const games = Array.from({ length: 2000 }, (_, i) => ({ appId: i + 1, title: 'Game ' + i, developer: '' }));
     await refreshCatalog({ path, check: true, load: async () => games });
-    assert.equal(await readFile(path, 'utf8'), 'old catalog');
+    assert.equal(await readFile(path, 'utf8'), old);
     await refreshCatalog({ path, load: async () => games });
     assert.deepEqual(JSON.parse(await readFile(path, 'utf8')), games);
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test('stops at a short final page without trying an invalid subsequent page', async () => {
+  const calls = [];
+  const games = await loadGames(async (page) => {
+    calls.push(page);
+    const count = page === 0 ? 1000 : 224;
+    return Array.from({ length: count }, (_, i) => ({
+      appid: page * 1000 + i + 1, name: 'Game ' + (page * 1000 + i), positive: 10, negative: 0,
+    }));
+  });
+  assert.deepEqual(calls, [0, 1]);
+  assert.equal(games.length, 1224);
+});
+
+test('smaller valid upstream results retain previous games instead of shrinking the catalog', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'gameguesser-'));
+  const path = join(dir, 'catalog.json');
+  try {
+    const previous = Array.from({ length: 6000 }, (_, i) => ({ appId: i + 1, title: 'Game ' + i, developer: '' }));
+    const fresh = Array.from({ length: 2100 }, (_, i) => ({ appId: i + 5001, title: 'Game ' + (i + 5000), developer: 'Updated' }));
+    await writeFile(path, JSON.stringify(previous));
+    const result = await refreshCatalog({ path, check: true, load: async () => fresh });
+    assert.equal(result.length, 6000);
+    assert.equal(new Set(result.map((game) => game.appId)).size, 6000);
+    assert.ok(result.some((game) => game.appId === 7100));
+    assert.deepEqual(JSON.parse(await readFile(path, 'utf8')), previous);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('rejects an empty first page but accepts an empty final page', async () => {
+  const mock = mockFetcher([json({}), json([]), json({}), json([])]);
+  await assert.rejects(mock.fetchPage(0), /unexpected catalog response shape/);
+  assert.deepEqual(await mock.fetchPage(1), []);
 });

@@ -1,8 +1,9 @@
-import { writeFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const outputPath = fileURLToPath(new URL('../src/generated-games.json', import.meta.url));
 const maxGames = 6000;
+const steamSpyPageSize = 1000;
 const excludedTitle = /soundtrack|dedicated server|benchmark|test server|wallpaper|editor|\bsdk\b|server|\bdemo\b|mod tools|blender|steamvr|soundpad|filmmaker|hentai|nude|porn|erotic|genital|huniecam|dating simulator|driver booster/i;
 
 function normalizedKey(title) {
@@ -19,10 +20,10 @@ const minRequestIntervalMs = 60_000;
 const maxAttempts = 3;
 const requestTimeoutMs = 30_000;
 
-function validPage(payload) {
-  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return false;
+function validPage(payload, page) {
+  if (!payload || typeof payload !== 'object') return false;
   const entries = Object.values(payload);
-  return entries.length > 0 && entries.every((game) =>
+  return (page > 0 || entries.length > 0) && entries.length <= steamSpyPageSize && entries.every((game) =>
     game && typeof game === 'object'
     && Number.isInteger(Number(game.appid)) && Number(game.appid) > 0
     && typeof game.name === 'string'
@@ -64,7 +65,7 @@ export function makePageFetcher({
         } catch {
           throw new Error(`invalid JSON (content type: ${response.headers.get('content-type') || 'unknown'})`);
         }
-        if (!validPage(payload)) throw new Error('unexpected catalog response shape');
+        if (!validPage(payload, page)) throw new Error('unexpected catalog response shape');
         return Object.values(payload);
       } catch (error) {
         const detail = error instanceof Error ? error.message : String(error);
@@ -82,6 +83,8 @@ export async function loadGames(fetchPage = makePageFetcher()) {
     const entries = await fetchPage(page);
     results.push(entries);
     console.log(`SteamSpy page ${page}: ${entries.length} entries.`);
+    // The final page can contain fewer than 1,000 entries. Do not fetch beyond it.
+    if (entries.length < steamSpyPageSize) break;
   }
 
   const candidates = results.flat().filter((game) => {
@@ -116,9 +119,39 @@ export async function loadGames(fetchPage = makePageFetcher()) {
   return games.sort((left, right) => left.title.localeCompare(right.title, 'en'));
 }
 
+async function keepExistingGames(freshGames, path) {
+  let previous;
+  try {
+    previous = JSON.parse(await readFile(path, 'utf8'));
+  } catch (error) {
+    if (error.code === 'ENOENT') return freshGames;
+    throw error;
+  }
+  if (!Array.isArray(previous) || !previous.every((game) => game && Number.isInteger(game.appId) && game.appId > 0 && typeof game.title === 'string')) {
+    throw new Error('Existing catalog has an unexpected shape; leaving it unchanged.');
+  }
+  const targetSize = Math.min(maxGames, previous.length);
+  if (freshGames.length >= targetSize) return freshGames;
+  const combined = [...freshGames];
+  const seenIds = new Set(freshGames.map((game) => game.appId));
+  const seenTitles = new Set(freshGames.map((game) => normalizedKey(game.title)));
+  for (const game of previous) {
+    const key = normalizedKey(game.title);
+    if (!key || seenIds.has(game.appId) || seenTitles.has(key) || excludedTitle.test(game.title)) continue;
+    combined.push(game);
+    seenIds.add(game.appId);
+    seenTitles.add(key);
+    if (combined.length >= targetSize) break;
+  }
+  if (combined.length < targetSize) throw new Error('Could not preserve the size of the existing catalog.');
+  console.log(`SteamSpy returned ${freshGames.length} unique games; retained ${combined.length - freshGames.length} previously cataloged games.`);
+  return combined.sort((left, right) => left.title.localeCompare(right.title, 'en'));
+}
+
 export async function refreshCatalog({ check = false, path = outputPath, load = loadGames } = {}) {
-  const games = await load();
-  if (games.length < 2000) throw new Error(`Only ${games.length} unique games were found; 2000 are required.`);
+  const freshGames = await load();
+  if (freshGames.length < 2000) throw new Error(`Only ${freshGames.length} unique games were found; 2000 are required.`);
+  const games = await keepExistingGames(freshGames, path);
   if (check) {
     console.log(`Catalog check passed: ${games.length} unique Steam games.`);
   } else {
