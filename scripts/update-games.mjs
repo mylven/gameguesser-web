@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
@@ -135,7 +136,16 @@ async function keepExistingGames(freshGames, path) {
   const combined = [...freshGames];
   const seenIds = new Set(freshGames.map((game) => game.appId));
   const seenTitles = new Set(freshGames.map((game) => normalizedKey(game.title)));
-  for (const game of previous) {
+  // Choose retained games by a stable title-independent priority. The stored
+  // file is alphabetized for display, not ranked by importance.
+  const retainedCandidates = previous.map((game) => ({
+    game,
+    priority: createHash('sha256').update('gameguesser:retain:v1:' + game.appId).digest('hex'),
+  })).sort((left, right) => (
+    (left.priority < right.priority ? -1 : left.priority > right.priority ? 1 : 0)
+    || left.game.appId - right.game.appId
+  ));
+  for (const { game } of retainedCandidates) {
     const key = normalizedKey(game.title);
     if (!key || seenIds.has(game.appId) || seenTitles.has(key) || excludedTitle.test(game.title)) continue;
     combined.push(game);

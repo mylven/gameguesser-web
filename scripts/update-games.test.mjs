@@ -141,3 +141,64 @@ test('requires 2,000 final games when no usable previous catalog exists', async 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('short upstream selection is independent of prior title order and prefers fresh metadata', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'gameguesser-'));
+  const path = join(dir, 'catalog.json');
+  try {
+    const previous = Array.from({ length: 6000 }, (_, i) => ({
+      appId: i + 1,
+      title: (i < 3000 ? 'A game ' : 'Z game ') + (i + 1),
+      developer: 'Previous',
+    }));
+    const fresh = [
+      ...previous.slice(0, 1000).map((game) => ({ ...game, developer: 'Fresh' })),
+      ...Array.from({ length: 844 }, (_, i) => ({ appId: 6001 + i, title: 'Fresh game ' + i, developer: 'Fresh' })),
+    ];
+    // A different app ID with the same title must not create a duplicate.
+    fresh[1000].title = previous[5999].title;
+
+    await writeFile(path, JSON.stringify(previous));
+    const ordered = await refreshCatalog({ path, check: true, load: async () => fresh });
+    const reverse = [...previous].reverse();
+    await writeFile(path, JSON.stringify(reverse));
+    const reversed = await refreshCatalog({ path, check: true, load: async () => fresh });
+
+    assert.equal(ordered.length, 6000);
+    assert.ok(JSON.stringify(reversed) === JSON.stringify(ordered), 'selection changed when retained rows were reversed');
+    assert.equal(new Set(ordered.map((game) => game.appId)).size, 6000);
+    assert.equal(new Set(ordered.map((game) => game.title.toLowerCase())).size, 6000);
+    assert.equal(ordered.find((game) => game.appId === 1).developer, 'Fresh');
+    assert.ok(ordered.some((game) => game.appId === 6001));
+    assert.ok(!ordered.some((game) => game.appId === 6000));
+    const retainedIds = new Set(ordered.map((game) => game.appId));
+    // Both eligible halves must contain retained and replaced entries.
+    for (const half of [previous.slice(1000, 3000), previous.slice(3000, 5999)]) {
+      assert.ok(half.some((game) => retainedIds.has(game.appId)));
+      assert.ok(half.some((game) => !retainedIds.has(game.appId)));
+    }
+    assert.ok(ordered.every((game, i) => i === 0 || ordered[i - 1].title.localeCompare(game.title, 'en') <= 0));
+    assert.deepEqual(JSON.parse(await readFile(path, 'utf8')), reverse);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('changing only existing titles does not change retained IDs', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'gameguesser-'));
+  const path = join(dir, 'catalog.json');
+  try {
+    const previous = Array.from({ length: 6000 }, (_, i) => ({ appId: i + 1, title: 'Old game ' + i, developer: '' }));
+    const fresh = Array.from({ length: 1200 }, (_, i) => ({ appId: i + 6001, title: 'New game ' + i, developer: '' }));
+    const ids = (games) => games.map((game) => game.appId).sort((a, b) => a - b);
+    await writeFile(path, JSON.stringify(previous));
+    const first = await refreshCatalog({ path, check: true, load: async () => fresh });
+    const renamed = previous.map((game, i) => ({ ...game, title: 'Renamed game ' + (6000 - i) }))
+      .sort((a, b) => a.title.localeCompare(b.title, 'en'));
+    await writeFile(path, JSON.stringify(renamed));
+    const second = await refreshCatalog({ path, check: true, load: async () => fresh });
+    assert.ok(JSON.stringify(ids(first)) === JSON.stringify(ids(second)), 'renaming titles changed selection');
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
